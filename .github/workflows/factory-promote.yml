@@ -1,0 +1,68 @@
+name: Factory staging promotion
+
+on:
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: Passing Factory CI run ID for this main revision
+        required: true
+        type: string
+      release_digest:
+        description: Approved release digest (sha256 plus 64 lowercase hex digits)
+        required: true
+        type: string
+      promotion_id:
+        description: Approved deployment request ID. Reuse it for retries.
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: factory-staging
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: ${{ github.repository_owner == 'spherune' && github.ref == 'refs/heads/main' && github.ref_protected }}
+    runs-on:
+      group: spherune-factory
+      labels: linux
+    environment: factory-staging
+    timeout-minutes: 15
+    # Runner image supplies bash, curl, sha256sum, jq, git and standard coreutils.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+
+      - name: Verify and promote the staged release
+        id: promotion
+        shell: bash
+        env:
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          RELEASE_DIGEST: ${{ inputs.release_digest }}
+          PROMOTION_ID: ${{ inputs.promotion_id }}
+          SPHERUNE_FACTORY_REPOSITORY: ${{ vars.SPHERUNE_FACTORY_REPOSITORY }}
+          SPHERUNE_FACTORY_STAGE_DIR: ${{ vars.SPHERUNE_FACTORY_STAGE_DIR }}
+          SPHERUNE_FACTORY_STATE_DIR: ${{ vars.SPHERUNE_FACTORY_STATE_DIR }}
+          SPHERUNE_FACTORY_TENANT: ${{ vars.SPHERUNE_FACTORY_TENANT }}
+          SPHERUNE_FACTORY_ENVIRONMENT: ${{ vars.SPHERUNE_FACTORY_ENVIRONMENT }}
+          SPHERUNE_FACTORY_API_ORIGIN: ${{ vars.SPHERUNE_FACTORY_API_ORIGIN }}
+          SPHERUNE_FACTORY_CONTEXT: ${{ vars.SPHERUNE_FACTORY_CONTEXT }}
+          SPHERUNE_FACTORY_ACCEPTANCE: ${{ vars.SPHERUNE_FACTORY_ACCEPTANCE }}
+          SPHERUNE_TENANT_CLUSTER_UID: ${{ vars.SPHERUNE_TENANT_CLUSTER_UID }}
+          SPHERUNE_TENANT_TOKEN_FILE: ${{ vars.SPHERUNE_TENANT_TOKEN_FILE }}
+          SPHERUNE_GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/factory-hosted-promotion
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.promotion.outputs.has_evidence == 'true' }}
+        with:
+          name: factory-promotion-${{ github.run_id }}-${{ github.run_attempt }}
+          path: tmp/factory-hosted/run.json
+          if-no-files-found: error
