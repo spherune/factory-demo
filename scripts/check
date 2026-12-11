@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "$0")/.."
+for script in scripts/check scripts/factoryctl scripts/factory-hosted-promotion; do
+  bash -n "$script"
+done
+digest=$(sha256sum < site/index.html)
+if [[ ${digest%% *} != 340190d856b3f074f9e49a615a1b47f1715157797b597a7ef18cebc5eed0504a ]]; then
+  printf '%s\n' 'Pages fixture SHA-256 mismatch.' >&2
+  exit 1
+fi
+./scripts/factoryctl --check-lock

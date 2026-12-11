@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+die() {
+  printf '%s\n' "$1" >&2
+  exit 1
+}
+
+case $# in
+  0) ;;
+  1) [[ $1 == --check ]] || die "Use factory-hosted-promotion [--check]." ;;
+  *) die "Use factory-hosted-promotion [--check]." ;;
+esac
+
+disjoint_roots() {
+  local first=$1 second=$2
+  [[ $first != / && $second != / && ! $first -ef $second &&
+    $first != "$second/"* && $second != "$first/"* ]]
+}
+
+[[ ${GITHUB_REF:-} == refs/heads/main && ${GITHUB_REF_PROTECTED:-} == true ]] ||
+  die "Use the repository's protected main branch."
+repo=${SPHERUNE_FACTORY_REPOSITORY:-}
+[[ $repo == spherune/* && ${GITHUB_REPOSITORY:-} == "$repo" ]] ||
+  die "The checkout must belong to the configured Spherune repository."
+[[ ${GITHUB_SHA:-} =~ ^[a-f0-9]{40}$ && $(git rev-parse HEAD) == "$GITHUB_SHA" ]] ||
+  die "The checkout must match the dispatch revision."
+[[ ${CI_RUN_ID:-} =~ ^[1-9][0-9]{0,18}$ && ${RELEASE_DIGEST:-} =~ ^sha256:[a-f0-9]{64}$ &&
+  ${PROMOTION_ID:-} =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] ||
+  die "Supply a numeric CI run ID, release digest and stable promotion ID."
+
+stage=${SPHERUNE_FACTORY_STAGE_DIR:-}
+state=${SPHERUNE_FACTORY_STATE_DIR:-}
+[[ $stage == /* && -d $stage && $state == /* && -d $state ]] ||
+  die "Provision the staging directory and durable promotion state on the runner."
+checkout=$(pwd -P)
+stage=$(cd -- "$stage" && pwd -P)
+state=$(cd -- "$state" && pwd -P)
+disjoint_roots "$stage" "$state" && disjoint_roots "$stage" "$checkout" && disjoint_roots "$state" "$checkout" ||
+  die "Use separate staging, durable state and checkout directories."
+
+staged="$stage/$GITHUB_SHA/${RELEASE_DIGEST#sha256:}"
+release="$staged/release.json"
+review="$staged/review.json"
+[[ -d $staged && $(cd -- "$staged" && pwd -P) == "$staged" &&
+  -f $review && ! -L $review && -f $release && ! -L $release ]] ||
+  die "Stage the sealed release and independent review for the exact revision and digest."
+./scripts/factoryctl hosted-preflight "$release" "$review"
+if [[ ${1:-} == --check ]]; then
+  printf '%s\n' "Staged release, review and target configuration passed local checks."
+  exit 0
+fi
+[[ -n ${SPHERUNE_GITHUB_TOKEN:-} && -f ${SPHERUNE_TENANT_TOKEN_FILE:-} ]] ||
+  die "Provision the GitHub token and short-lived tenant runner credential."
+
+run="$state/$PROMOTION_ID"
+[[ ! -L $run && ! -L $run/run.json ]] || die "The promotion record must stay in the durable state directory."
+if [[ -e $run/run.json ]]; then
+  jq -e --arg run_id "$CI_RUN_ID" --arg revision "$GITHUB_SHA" \
+    '.revision == $revision and (.ci.runId | tostring) == $run_id' "$run/run.json" >/dev/null ||
+    die "Reuse this promotion ID with its original revision and CI run."
+else
+  ./scripts/factoryctl start-ci "$run" "$repo" "$CI_RUN_ID"
+fi
+
+record_snapshot() {
+  local status=$?
+  mkdir -p tmp/factory-hosted
+  # Factory records the attempt before submitting. The copy is only for display and download.
+  if ./scripts/factoryctl export "$run" > tmp/factory-hosted/run.next; then
+    mv tmp/factory-hosted/run.next tmp/factory-hosted/run.json
+    if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+      printf 'has_evidence=true\n' >> "$GITHUB_OUTPUT"
+    fi
+  else
+    status=1
+  fi
+  exit "$status"
+}
+trap record_snapshot EXIT
+./scripts/factoryctl import-review "$run" "$review"
+./scripts/factoryctl release "$run" "$release" "$SPHERUNE_FACTORY_TENANT" "$SPHERUNE_FACTORY_ENVIRONMENT"
+./scripts/factoryctl promote-tenant "$run" "$release" "$repo" "$SPHERUNE_FACTORY_API_ORIGIN" "$SPHERUNE_FACTORY_CONTEXT"
+if [[ ${SPHERUNE_FACTORY_ACCEPTANCE:-} == pages ]]; then
+  ./scripts/factoryctl accept-tenant "$run" "$release" "$SPHERUNE_FACTORY_API_ORIGIN" "$SPHERUNE_FACTORY_CONTEXT"
+fi

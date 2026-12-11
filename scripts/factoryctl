@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+invalid_lock() {
+  printf '%s\n' 'factoryctl.lock requires a release tag, SHA-256 and platform compiler commit in a regular file.' >&2
+  exit 1
+}
+lock_file="$root/factoryctl.lock"
+[[ -f $lock_file && ! -L $lock_file ]] || invalid_lock
+lock=
+# A successful NUL-delimited read means the lock contains a NUL.
+if IFS= read -r -d '' lock < "$lock_file"; then
+  invalid_lock
+fi
+lock=${lock%$'\n'}
+lock_pattern='^(v[0-9]+\.[0-9]+\.[0-9]+) ([a-f0-9]{64}) ([a-f0-9]{40})$'
+[[ $lock =~ $lock_pattern ]] || invalid_lock
+tag=${BASH_REMATCH[1]}
+sha=${BASH_REMATCH[2]}
+compiler=${BASH_REMATCH[3]}
+if [[ $sha != *[1-9a-f]* || $compiler != *[1-9a-f]* ]]; then
+  printf '%s\n' 'Publish factoryctl and replace the unpublished pins in factoryctl.lock.' >&2
+  exit 1
+fi
+if [[ $# == 1 && $1 == --check-lock ]]; then
+  exit 0
+fi
+
+verify() {
+  local digest
+  digest=$(sha256sum < "$1") || return
+  [[ ${digest%% *} == "$sha" ]]
+}
+
+cache="$root/tmp/factoryctl"
+binary="$cache/$sha"
+test_binary=
+if [[ ${SPHERUNE_FACTORYCTL_TEST:-} == 1 ]]; then
+  test_binary=${SPHERUNE_FACTORYCTL_TEST_BINARY:?Supply a local test binary}
+fi
+
+if [[ -n $test_binary || ! -f $binary ]]; then
+  mkdir -p -- "$cache"
+  pending=$(mktemp "$cache/.download.XXXXXXXX")
+  trap 'rm -f -- "$pending"' EXIT
+  if [[ -n $test_binary ]]; then
+    cp -- "$test_binary" "$pending"
+  else
+    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      --max-time 120 --output "$pending" \
+      "https://github.com/spherune/factory-demo/releases/download/$tag/factoryctl-linux-amd64"
+  fi
+  verify "$pending" || { printf '%s\n' 'factoryctl SHA-256 mismatch.' >&2; exit 1; }
+  chmod 0700 "$pending"
+  mv -f -- "$pending" "$binary"
+fi
+verify "$binary" || { printf '%s\n' 'factoryctl SHA-256 mismatch.' >&2; exit 1; }
+exec "$binary" "$@"
